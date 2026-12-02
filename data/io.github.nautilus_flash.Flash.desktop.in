@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Flash Copy
+Comment=File copy and move progress
+Exec=@BINDIR@/nautilus-flash
+Icon=edit-copy
+Terminal=false
+NoDisplay=true
+DBusActivatable=true
+Categories=Utility;FileTools;

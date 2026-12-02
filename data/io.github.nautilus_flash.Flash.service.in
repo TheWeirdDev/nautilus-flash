@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=io.github.nautilus_flash.Flash
+Exec=@BINDIR@/nautilus-flash --gapplication-service

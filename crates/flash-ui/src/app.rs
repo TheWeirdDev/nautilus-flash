@@ -151,6 +151,20 @@ pub fn run() -> glib::ExitCode {
     });
     state.install_actions();
 
+    // org.freedesktop.Application.Activate (DBusActivatable launch): there is
+    // no UI without an operation, so only raise the window if one exists.
+    app.connect_activate(glib::clone!(
+        #[strong]
+        state,
+        move |_| {
+            if let Some(w) = state.window.borrow().as_ref() {
+                w.present();
+            } else {
+                tracing::info!("activated with no operations; nothing to show");
+            }
+        }
+    ));
+
     app.connect_command_line(glib::clone!(
         #[strong]
         state,

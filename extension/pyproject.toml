@@ -1,0 +1,35 @@
+[project]
+name = "nautilus-flash-extension"
+version = "0.1.0"
+description = "Nautilus extension routing pastes to nautilus-flash"
+requires-python = ">=3.12"
+dependencies = []  # PyGObject + nautilus-python come from the system
+
+[dependency-groups]
+dev = [
+    "pytest==9.0.2",
+    "ruff==0.17.6",
+    "pygobject-stubs==2.13.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF", "ANN", "PL", "PT", "TRY", "BLE", "FBT", "N", "S", "LOG"]
+ignore = ["N815", "N816"]  # keysym constants mirror GDK names (KEY_v)
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S106", "PLR2004", "ANN", "FBT"]
+
+[tool.pyright]
+venvPath = "."
+venv = ".venv"
