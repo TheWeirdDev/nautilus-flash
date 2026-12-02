@@ -15,6 +15,8 @@ use crate::op_view;
 use crate::runner::Handle;
 
 const CLEAN_LINGER: Duration = Duration::from_millis(1500);
+/// Fixed content width; the height always follows the content.
+const CONTENT_WIDTH: i32 = 480;
 const R_STOP: &str = "stop";
 const R_KEEP: &str = "keep";
 
@@ -33,6 +35,7 @@ pub struct OpsWindow {
 impl OpsWindow {
     pub fn new(app: &adw::Application) -> Rc<Self> {
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        list.set_size_request(CONTENT_WIDTH, -1);
         let scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .propagate_natural_height(true)
@@ -46,8 +49,11 @@ impl OpsWindow {
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("File Operations")
-            .default_width(480)
-            .resizable(true)
+            // Non-resizable GTK 4 windows are sized to their content on every
+            // relayout, so expanding/collapsing details (or adding/removing
+            // panels) grows *and* shrinks the window. A resizable window
+            // would only ever grow.
+            .resizable(false)
             .content(&toolbar)
             .build();
 
@@ -198,6 +204,8 @@ impl OpsWindow {
 /// Development hook: `FLASH_SNAPSHOT_PNG=/path.png` renders the window
 /// offscreen through its own GSK renderer after `FLASH_SNAPSHOT_DELAY_MS`
 /// (default 3000). Lets the dialog be inspected without capturing the screen.
+/// With `FLASH_SNAPSHOT_TOGGLE=1` it then flips every expander and writes a
+/// second `<path>.toggled.png`, logging both window heights.
 fn schedule_debug_snapshot(window: &adw::ApplicationWindow) {
     let Ok(path) = std::env::var("FLASH_SNAPSHOT_PNG") else {
         return;
@@ -211,12 +219,53 @@ fn schedule_debug_snapshot(window: &adw::ApplicationWindow) {
         glib::clone!(
             #[weak]
             window,
-            move || match render_png(&window, &path) {
-                Ok(()) => tracing::info!(%path, "debug snapshot written"),
-                Err(e) => tracing::error!(%path, error = %e, "debug snapshot failed"),
+            move || {
+                debug_snapshot(&window, &path);
+                if std::env::var_os("FLASH_SNAPSHOT_TOGGLE").is_none() {
+                    return;
+                }
+                for e in expanders(window.upcast_ref()) {
+                    e.set_expanded(!e.is_expanded());
+                }
+                glib::timeout_add_local_once(
+                    Duration::from_millis(500),
+                    glib::clone!(
+                        #[weak]
+                        window,
+                        move || debug_snapshot(&window, &format!("{path}.toggled.png"))
+                    ),
+                );
             }
         ),
     );
+}
+
+fn debug_snapshot(window: &adw::ApplicationWindow, path: &str) {
+    match render_png(window, path) {
+        Ok(()) => tracing::info!(
+            %path,
+            width = window.width(),
+            height = window.height(),
+            "debug snapshot written"
+        ),
+        Err(e) => tracing::error!(%path, error = %e, "debug snapshot failed"),
+    }
+}
+
+fn expanders(root: &gtk::Widget) -> Vec<gtk::Expander> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.clone()];
+    while let Some(w) = stack.pop() {
+        if let Some(e) = w.downcast_ref::<gtk::Expander>() {
+            found.push(e.clone());
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            stack.push(c);
+        }
+    }
+    found
 }
 
 fn render_png(window: &adw::ApplicationWindow, path: &str) -> Result<(), String> {
