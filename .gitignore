@@ -1,0 +1,5 @@
+target/
+bench-data/
+bench-*.md
+__pycache__/
+.ruff_cache/
