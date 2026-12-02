@@ -138,4 +138,4 @@ the source tarball and `SHA256SUMS`.
 
 ## License
 
-GPL-3.0-or-later.
+GPL-3.0-or-later — see [LICENSE](LICENSE).

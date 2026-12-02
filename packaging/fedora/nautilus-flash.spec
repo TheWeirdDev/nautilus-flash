@@ -44,6 +44,7 @@ packaging/stage.sh --destdir %{buildroot} --bindir %{_bindir} --datadir %{_datad
     --build-dir target/release
 
 %files
+%license LICENSE
 %{_bindir}/nautilus-flash
 %{_bindir}/flash-copy
 %{_datadir}/dbus-1/services/io.github.nautilus_flash.Flash.service
