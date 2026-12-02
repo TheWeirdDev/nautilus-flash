@@ -20,6 +20,8 @@ depends=(
   python-nautilus
 )
 makedepends=(cargo)
+# Release profile has no DWARF; match the deb/rpm (no separate debug package).
+options=(!debug)
 source=("$pkgname-$pkgver.tar.gz")
 sha256sums=('SKIP')
 
