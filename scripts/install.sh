@@ -37,30 +37,12 @@ uninstall() {
 	log "uninstalled; restart Nautilus with: nautilus -q"
 }
 
-render() { # template -> dest
-	sed "s|@BINDIR@|$BINDIR|g" "$1" >"$2.tmp"
-	install -Dm644 "$2.tmp" "$2"
-	rm -f -- "$2.tmp"
-}
-
 install_all() {
 	log "building release binaries"
 	cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" \
 		-p flash-ui -p flash-cli
 
-	install -Dm755 "$ROOT/target/release/nautilus-flash" "$BINDIR/nautilus-flash"
-	install -Dm755 "$ROOT/target/release/flash-copy" "$BINDIR/flash-copy"
-
-	mkdir -p "$SERVICES" "$APPS"
-	render "$ROOT/data/$APP_ID.service.in" "$SERVICES/$APP_ID.service"
-	render "$ROOT/data/$APP_ID.desktop.in" "$APPS/$APP_ID.desktop"
-
-	rm -rf -- "${EXT:?}/$PKG"
-	install -Dm644 "$ROOT/extension/nautilus_flash.py" "$EXT/nautilus_flash.py"
-	local f
-	for f in "$ROOT/extension/$PKG"/*.py; do
-		install -Dm644 "$f" "$EXT/$PKG/$(basename "$f")"
-	done
+	"$ROOT/packaging/stage.sh" --bindir "$BINDIR" --datadir "$DATA"
 	remove_spike
 
 	log "installed to $BINDIR and $DATA"

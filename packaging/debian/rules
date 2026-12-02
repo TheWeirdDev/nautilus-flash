@@ -1,0 +1,28 @@
+#!/usr/bin/make -f
+# Crates are fetched from crates.io at build time (pinned by Cargo.lock).
+export CARGO_HOME = $(CURDIR)/debian/cargo-home
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+
+override_dh_auto_build:
+	cargo build --release --locked -p flash-ui -p flash-cli
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	cargo test --release --locked --workspace
+endif
+
+override_dh_auto_install:
+	packaging/stage.sh --destdir $(CURDIR)/debian/nautilus-flash --prefix /usr --build-dir target/release
+
+override_dh_auto_clean:
+	rm -rf target debian/cargo-home
+
+# Release binaries carry no DWARF; nothing for dwz or a dbgsym package.
+override_dh_dwz:
+
+override_dh_strip:
+	dh_strip --no-automatic-dbgsym

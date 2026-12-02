@@ -1,0 +1,28 @@
+Source: nautilus-flash
+Section: utils
+Priority: optional
+Maintainer: Alireza |S.N| <alireza6677@gmail.com>
+Rules-Requires-Root: no
+Build-Depends: debhelper-compat (= 13),
+               cargo (>= 1.92),
+               rustc (>= 1.92),
+               pkgconf,
+               libgtk-4-dev (>= 4.14),
+               libadwaita-1-dev (>= 1.6),
+               libglib2.0-dev (>= 2.80)
+Standards-Version: 4.7.2
+
+Package: nautilus-flash
+Architecture: any
+Depends: ${shlibs:Depends},
+         ${misc:Depends},
+         dbus,
+         gir1.2-gtk-4.0,
+         nautilus,
+         python3-gi,
+         python3-nautilus
+Description: Windows-style copy progress dialog and faster copy engine for Nautilus
+ Replaces Nautilus' copy progress with a Windows-style dialog (pause, cancel,
+ live throughput chart, conflict resolution) backed by a parallel, reflink-
+ and copy_file_range-aware copy engine. Adds "Paste with Flash" and
+ "Copy/Move to... with Flash" menu items; Ctrl+V takeover is opt-in.

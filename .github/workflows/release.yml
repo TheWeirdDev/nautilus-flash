@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Manual runs build every package but publish no release.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  source:
+    name: Source tarball
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: version
+        name: Check tag matches every version declaration
+        run: |
+          expect=()
+          [[ $GITHUB_REF_TYPE == tag ]] && expect=("${GITHUB_REF_NAME#v}")
+          version=$(packaging/check-version.sh "${expect[@]}")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Create source tarball
+        run: packaging/dist.sh dist "$GITHUB_SHA"
+      - uses: actions/upload-artifact@v5
+        with:
+          name: source
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  package:
+    name: ${{ matrix.name }}
+    needs: source
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Arch Linux
+            distro: arch
+            image: docker.io/library/archlinux:latest
+          - name: Ubuntu 26.04
+            distro: ubuntu
+            image: docker.io/library/ubuntu:26.04
+          - name: Fedora 45
+            distro: fedora
+            image: registry.fedoraproject.org/fedora:45
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: source
+          path: dist
+      - name: Build package
+        env:
+          TARBALL: dist/nautilus-flash-${{ needs.source.outputs.version }}.tar.gz
+        run: |
+          tar -xzf "$TARBALL" -C "$RUNNER_TEMP"
+          bash "$RUNNER_TEMP/nautilus-flash-${{ needs.source.outputs.version }}/packaging/ci/build-${{ matrix.distro }}.sh" \
+            "$TARBALL" out
+      - uses: actions/upload-artifact@v5
+        with:
+          name: package-${{ matrix.distro }}
+          path: out/*
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    needs: [source, package]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums
+        working-directory: artifacts
+        run: sha256sum -- * | tee SHA256SUMS
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" artifacts/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "nautilus-flash ${{ needs.source.outputs.version }}" \
+            --generate-notes --verify-tag
