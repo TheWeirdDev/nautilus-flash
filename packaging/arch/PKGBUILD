@@ -7,6 +7,7 @@ pkgver=0.1.0
 pkgrel=1
 pkgdesc='Windows-style copy progress dialog and faster copy engine for Nautilus'
 arch=(x86_64 aarch64)
+url='https://github.com/TheWeirdDev/nautilus-flash'
 license=(GPL-3.0-or-later)
 depends=(
   dbus
