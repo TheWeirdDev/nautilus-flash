@@ -2,7 +2,7 @@
 %global debug_package %{nil}
 
 Name:           nautilus-flash
-Version:        0.1.0
+Version:        0.1.1
 Release:        1%{?dist}
 Summary:        Windows-style copy progress dialog and faster copy engine for Nautilus
 License:        GPL-3.0-or-later
@@ -53,5 +53,9 @@ packaging/stage.sh --destdir %{buildroot} --bindir %{_bindir} --datadir %{_datad
 %{_datadir}/nautilus-python/extensions/nautilus_flash_ext/
 
 %changelog
+* Thu Dec 03 2026 Alireza |S.N| <alireza6677@gmail.com> - 0.1.1-1
+- Move never deletes data that was not copied or did not reach the device
+- Fix CLI hang, relative CLI paths, long Keep Both names, duplicate paste
+
 * Wed Dec 02 2026 Alireza |S.N| <alireza6677@gmail.com> - 0.1.0-1
 - Initial package

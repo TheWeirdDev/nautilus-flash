@@ -3,7 +3,7 @@
 # Builds from the release source tarball (packaging/dist.sh) placed next to
 # this file; packaging/ci/build-arch.sh does that in CI.
 pkgname=nautilus-flash
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='Windows-style copy progress dialog and faster copy engine for Nautilus'
 arch=(x86_64 aarch64)

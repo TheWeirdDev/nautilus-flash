@@ -1,6 +1,6 @@
 [project]
 name = "nautilus-flash-extension"
-version = "0.1.0"
+version = "0.1.1"
 description = "Nautilus extension routing pastes to nautilus-flash"
 requires-python = ">=3.12"
 dependencies = []  # PyGObject + nautilus-python come from the system
