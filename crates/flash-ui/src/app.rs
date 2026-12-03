@@ -8,6 +8,7 @@
 //!    forwarded to the primary instance by `GApplication`.
 
 use std::cell::RefCell;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -48,29 +49,42 @@ pub fn spec_from_uris(
 }
 
 /// Parse CLI words `copy|move DEST SOURCE...` (paths or URIs).
+///
+/// Relative paths resolve against *this* process's working directory.
+#[deprecated(note = "resolves relative paths in the primary instance's cwd; use spec_from_cmdline")]
+#[allow(dead_code)] // kept for the deprecation period; no callers left
 pub fn spec_from_args(args: &[String]) -> Result<Spec, String> {
+    let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    spec_from_cmdline(&args, |arg| gio::File::for_commandline_arg(arg))
+}
+
+/// Parse CLI words `copy|move DEST SOURCE...` (paths or URIs). `resolve`
+/// turns each path argument into a file; pass
+/// [`gio::ApplicationCommandLine::create_file_for_arg`] so relative paths
+/// resolve in the *invoking* shell's directory, not the primary instance's.
+pub fn spec_from_cmdline(
+    args: &[OsString],
+    resolve: impl Fn(&OsStr) -> gio::File,
+) -> Result<Spec, String> {
     let (verb, rest) = args.split_first().ok_or(USAGE)?;
-    let operation = match verb.as_str() {
-        "copy" => Operation::Copy,
-        "move" => Operation::Move,
+    let operation = match verb.to_str() {
+        Some("copy") => Operation::Copy,
+        Some("move") => Operation::Move,
         _ => return Err(USAGE.to_owned()),
     };
     let (dest, sources) = rest.split_first().ok_or(USAGE)?;
     if sources.is_empty() {
         return Err(USAGE.to_owned());
     }
-    let to_path = |arg: &str| -> Result<PathBuf, String> {
-        gio::File::for_commandline_arg(arg)
+    let to_path = |arg: &OsString| -> Result<PathBuf, String> {
+        resolve(arg)
             .path()
-            .ok_or_else(|| format!("not a local file: {arg}"))
+            .ok_or_else(|| format!("not a local file: {}", arg.to_string_lossy()))
     };
     Ok(Spec {
         operation,
         dest: to_path(dest)?,
-        sources: sources
-            .iter()
-            .map(|s| to_path(s))
-            .collect::<Result<_, _>>()?,
+        sources: sources.iter().map(to_path).collect::<Result<_, _>>()?,
     })
 }
 
@@ -169,12 +183,8 @@ pub fn run() -> glib::ExitCode {
         #[strong]
         state,
         move |_, cmdline| {
-            let args: Vec<String> = cmdline
-                .arguments()
-                .iter()
-                .skip(1)
-                .map(|a| a.to_string_lossy().into_owned())
-                .collect();
+            // Kept as OsString: non-UTF-8 file names are legal.
+            let args: Vec<OsString> = cmdline.arguments().into_iter().skip(1).collect();
             if args.is_empty() {
                 // Plain launch: nothing to do unless operations are showing.
                 if let Some(w) = state.window.borrow().as_ref() {
@@ -182,7 +192,7 @@ pub fn run() -> glib::ExitCode {
                 }
                 return glib::ExitCode::SUCCESS;
             }
-            match spec_from_args(&args) {
+            match spec_from_cmdline(&args, |arg| cmdline.create_file_for_arg(arg)) {
                 Ok(spec) => {
                     state.start(spec);
                     glib::ExitCode::SUCCESS
@@ -225,7 +235,54 @@ mod tests {
         assert!(spec_from_uris(Operation::Copy, "file:///d", &[]).is_err());
     }
 
+    fn os(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    fn in_dir(cwd: &'static str) -> impl Fn(&OsStr) -> gio::File {
+        move |arg| gio::File::for_commandline_arg_and_cwd(arg, cwd)
+    }
+
     #[test]
+    fn relative_args_resolve_in_the_callers_directory() {
+        let spec =
+            spec_from_cmdline(&os(&["move", "../dst", "a.txt"]), in_dir("/home/u/work")).unwrap();
+        assert_eq!(spec.dest, PathBuf::from("/home/u/dst"));
+        assert_eq!(spec.sources, [PathBuf::from("/home/u/work/a.txt")]);
+    }
+
+    #[test]
+    fn non_utf8_args_survive() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = OsStr::from_bytes(b"/tmp/\xe9t\xe9");
+        let args = vec![
+            OsString::from("copy"),
+            OsString::from("/tmp/d"),
+            name.to_owned(),
+        ];
+        let spec = spec_from_cmdline(&args, in_dir("/")).unwrap();
+        assert_eq!(spec.sources, [PathBuf::from(name)]);
+    }
+
+    #[test]
+    fn cmdline_args() {
+        let spec = spec_from_cmdline(
+            &os(&["move", "/tmp/d", "/tmp/a", "file:///tmp/b"]),
+            in_dir("/"),
+        )
+        .unwrap();
+        assert_eq!(spec.operation, Operation::Move);
+        assert_eq!(
+            spec.sources,
+            [PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]
+        );
+        assert!(spec_from_cmdline(&os(&["copy", "/tmp/d"]), in_dir("/")).is_err());
+        assert!(spec_from_cmdline(&os(&["rename", "/a", "/b"]), in_dir("/")).is_err());
+        assert!(spec_from_cmdline(&[], in_dir("/")).is_err());
+    }
+
+    #[test]
+    #[allow(deprecated)]
     fn cli_args() {
         let spec = spec_from_args(&s(&["move", "/tmp/d", "/tmp/a", "file:///tmp/b"])).unwrap();
         assert_eq!(spec.operation, Operation::Move);

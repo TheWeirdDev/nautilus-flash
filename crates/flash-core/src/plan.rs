@@ -116,7 +116,7 @@ fn file_name(path: &Path) -> Result<OsString, CopyError> {
 }
 
 /// Rejects copying a directory into itself or one of its descendants.
-fn check_not_into_itself(src: &Path, dest_dir_canon: &Path) -> Result<(), CopyError> {
+pub(crate) fn check_not_into_itself(src: &Path, dest_dir_canon: &Path) -> Result<(), CopyError> {
     let src_canon = fs::canonicalize(src).map_err(|e| CopyError::io("canonicalize", src, e))?;
     if dest_dir_canon.starts_with(&src_canon) {
         return Err(CopyError::IntoItself {

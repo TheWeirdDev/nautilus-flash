@@ -10,6 +10,7 @@ from gi.repository import Gio, GLib, Gtk, Nautilus  # pyright: ignore[reportAttr
 from .clipboard import has_files
 from .decide import Operation, operation_for
 from .dispatch import active_window, paste, send, stock_paste
+from .helper import Delivery
 from .runtime import Runtime
 
 LOG = logging.getLogger("nautilus-flash")
@@ -95,8 +96,10 @@ def _choose_and_send(
             operation,
             folder,
             uris,
-            on_done=lambda ok: (
-                None if ok else LOG.error("menu: %s request failed", operation.value)
+            on_done=lambda outcome: (
+                None
+                if outcome is Delivery.ACCEPTED
+                else LOG.error("menu: %s request %s", operation.value, outcome.value)
             ),
         )
 

@@ -7,6 +7,7 @@ service file. Strictly asynchronous: this runs on Nautilus' main thread.
 
 from __future__ import annotations
 
+import enum
 import logging
 from collections.abc import Callable, Sequence
 
@@ -18,6 +19,60 @@ from .decide import Operation
 LOG = logging.getLogger("nautilus-flash")
 
 OnDone = Callable[[GLib.Error | None], None]
+
+
+class Delivery(enum.Enum):
+    """What a finished Activate call says about the request."""
+
+    ACCEPTED = "accepted"
+    # Proven not to have reached the app: safe to let Nautilus do it instead.
+    NOT_DELIVERED = "not-delivered"
+    # The app may or may not be running it (timeout, dropped connection):
+    # a fallback could run the same copy/move twice.
+    UNKNOWN = "unknown"
+
+
+# Errors raised before the app ever saw the request (no owner, could not be
+# started) or an explicit rejection reply from it.
+_UNDELIVERED_DBUS_ERRORS: frozenset[Gio.DBusError] = frozenset(
+    {
+        Gio.DBusError.SERVICE_UNKNOWN,
+        Gio.DBusError.NAME_HAS_NO_OWNER,
+        Gio.DBusError.SPAWN_EXEC_FAILED,
+        Gio.DBusError.SPAWN_FORK_FAILED,
+        Gio.DBusError.SPAWN_CHILD_EXITED,
+        Gio.DBusError.SPAWN_CHILD_SIGNALED,
+        Gio.DBusError.SPAWN_FAILED,
+        Gio.DBusError.SPAWN_SETUP_FAILED,
+        Gio.DBusError.SPAWN_CONFIG_INVALID,
+        Gio.DBusError.SPAWN_SERVICE_INVALID,
+        Gio.DBusError.SPAWN_SERVICE_NOT_FOUND,
+        Gio.DBusError.SPAWN_PERMISSIONS_INVALID,
+        Gio.DBusError.SPAWN_FILE_INVALID,
+        Gio.DBusError.SPAWN_NO_MEMORY,
+        Gio.DBusError.UNKNOWN_METHOD,
+        Gio.DBusError.UNKNOWN_OBJECT,
+        Gio.DBusError.UNKNOWN_INTERFACE,
+        Gio.DBusError.INVALID_ARGS,
+        Gio.DBusError.ACCESS_DENIED,
+        Gio.DBusError.NOT_SUPPORTED,
+    }
+)
+
+
+def delivery(err: GLib.Error | None) -> Delivery:
+    """Classify an Activate result. Anything not proven undelivered is
+    UNKNOWN: a missing paste is recoverable, a duplicated move is not."""
+    if err is None:
+        return Delivery.ACCEPTED
+    if any(err.matches(Gio.DBusError.quark(), c) for c in _UNDELIVERED_DBUS_ERRORS):
+        return Delivery.NOT_DELIVERED
+    LOG.warning(
+        "helper: request outcome unknown (%s: %s); not falling back",
+        err.domain,
+        err.message,
+    )
+    return Delivery.UNKNOWN
 
 
 def activate_params(

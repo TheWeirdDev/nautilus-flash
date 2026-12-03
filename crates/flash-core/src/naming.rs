@@ -38,26 +38,52 @@ fn split_ext(name: &[u8], is_dir: bool) -> (&[u8], &[u8]) {
     }
 }
 
+/// Byte length of the UTF-8 sequence a lead byte starts (0 if not a lead).
+const fn utf8_width(lead: u8) -> usize {
+    match lead {
+        0x00..=0x7F => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 0,
+    }
+}
+
+/// Cuts `stem` to at most `budget` bytes. A valid multi-byte UTF-8
+/// character split by the cut is dropped whole; other bytes (non-UTF-8
+/// names are legal on Linux) are kept raw and never re-encoded.
+fn truncate_stem(stem: &[u8], budget: usize) -> &[u8] {
+    if stem.len() <= budget {
+        return stem;
+    }
+    let cut = (budget.saturating_sub(3)..budget)
+        .find(|&i| {
+            let w = utf8_width(stem[i]);
+            i + w > budget
+                && stem
+                    .get(i..i + w)
+                    .is_some_and(|c| std::str::from_utf8(c).is_ok())
+        })
+        .unwrap_or(budget);
+    &stem[..cut]
+}
+
 /// The `n`-th candidate name (n >= 1). Truncates the stem on a char boundary
-/// so the result never exceeds `NAME_MAX` bytes.
+/// so the result never exceeds `NAME_MAX` bytes. An extension too long to
+/// leave room for the suffix is treated as part of the stem.
 #[must_use]
 pub fn copy_name(name: &OsStr, n: u32, is_dir: bool) -> OsString {
-    let (stem, ext) = split_ext(name.as_bytes(), is_dir);
     let suffix = if n <= 1 {
         " (copy)".to_owned()
     } else {
         format!(" (copy {n})")
     };
-    let budget = NAME_MAX.saturating_sub(suffix.len() + ext.len());
-    let stem = if stem.len() > budget {
-        let s = String::from_utf8_lossy(&stem[..budget]);
-        // Lossy decoding of a cut multi-byte char yields U+FFFD; drop it.
-        let trimmed = s.trim_end_matches('\u{FFFD}');
-        trimmed.as_bytes().to_vec()
-    } else {
-        stem.to_vec()
+    let (stem, ext) = match split_ext(name.as_bytes(), is_dir) {
+        (_, ext) if suffix.len() + ext.len() >= NAME_MAX => (name.as_bytes(), &b""[..]),
+        split => split,
     };
-    let mut out = stem;
+    let budget = NAME_MAX - (suffix.len() + ext.len());
+    let mut out = truncate_stem(stem, budget).to_vec();
     out.extend_from_slice(suffix.as_bytes());
     out.extend_from_slice(ext);
     OsString::from_vec(out)
@@ -70,12 +96,28 @@ pub fn free_copy_path(
     is_dir: bool,
     is_free: impl Fn(&Path) -> bool,
 ) -> Result<PathBuf, CopyError> {
-    (1..=MAX_ATTEMPTS)
-        .map(|n| dir.join(copy_name(name, n, is_dir)))
-        .find(|candidate| is_free(candidate))
-        .ok_or_else(|| CopyError::NoFreeName {
-            path: dir.join(name),
-        })
+    free_copy_path_checked(dir, name, is_dir, |p| Ok(is_free(p)))
+}
+
+/// Like [`free_copy_path`], but `probe` may fail (e.g. `EACCES` on `lstat`);
+/// the first failure stops the search and is returned as-is instead of
+/// being mistaken for an occupied name.
+pub fn free_copy_path_checked(
+    dir: &Path,
+    name: &OsStr,
+    is_dir: bool,
+    probe: impl Fn(&Path) -> Result<bool, CopyError>,
+) -> Result<PathBuf, CopyError> {
+    for n in 1..=MAX_ATTEMPTS {
+        let candidate = dir.join(copy_name(name, n, is_dir));
+        if probe(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    tracing::warn!(dir = %dir.display(), attempts = MAX_ATTEMPTS, "no free copy name");
+    Err(CopyError::NoFreeName {
+        path: dir.join(name),
+    })
 }
 
 #[cfg(test)]
@@ -122,6 +164,65 @@ mod tests {
         assert!(out.len() <= NAME_MAX, "len {}", out.len());
         let s = out.into_string().expect("valid utf-8 after truncation");
         assert!(s.ends_with(" (copy 12).txt"));
+    }
+
+    #[test]
+    fn non_utf8_long_names_are_cut_as_raw_bytes() {
+        // 250 Latin-1 bytes: invalid UTF-8 throughout.
+        let mut raw = vec![0xE9u8; 246];
+        raw.extend_from_slice(b".txt");
+        let out = copy_name(OsStr::from_bytes(&raw), 1, false);
+        assert!(out.len() <= NAME_MAX, "len {}", out.len());
+        let bytes = out.as_bytes();
+        assert!(bytes.ends_with(b" (copy).txt"));
+        let stem = &bytes[..bytes.len() - b" (copy).txt".len()];
+        assert!(stem.iter().all(|&b| b == 0xE9), "stem was re-encoded");
+        assert_eq!(stem.len(), NAME_MAX - b" (copy).txt".len());
+    }
+
+    #[test]
+    fn non_utf8_name_never_ends_inside_a_utf8_char() {
+        // One invalid byte up front, then 3-byte chars cut mid-sequence.
+        let mut raw = vec![0xFFu8];
+        raw.extend_from_slice("€".repeat(90).as_bytes()); // 270 bytes
+        let out = copy_name(OsStr::from_bytes(&raw), 1, true);
+        assert!(out.len() <= NAME_MAX);
+        let stem = &out.as_bytes()[..out.len() - b" (copy)".len()];
+        assert!(std::str::from_utf8(&stem[1..]).is_ok(), "cut inside a char");
+    }
+
+    #[test]
+    fn huge_extension_is_folded_into_the_stem() {
+        let long = format!("a.{}", "x".repeat(250));
+        let out = copy_name(OsStr::new(&long), 1, false);
+        assert_eq!(out.len(), NAME_MAX);
+        let s = out.into_string().unwrap();
+        assert!(s.ends_with(" (copy)"), "{s}");
+        assert!(s.starts_with("a.xxx"));
+    }
+
+    #[test]
+    fn exact_fit_is_untouched() {
+        let stem = "s".repeat(NAME_MAX - " (copy).txt".len());
+        let out = copy_name(OsStr::new(&format!("{stem}.txt")), 1, false);
+        assert_eq!(out.len(), NAME_MAX);
+        assert_eq!(out.into_string().unwrap(), format!("{stem} (copy).txt"));
+    }
+
+    #[test]
+    fn checked_probe_error_stops_the_search() {
+        let calls = std::cell::Cell::new(0);
+        let err = free_copy_path_checked(Path::new("/d"), OsStr::new("a"), false, |p| {
+            calls.set(calls.get() + 1);
+            Err(CopyError::io(
+                "stat",
+                p,
+                std::io::ErrorKind::PermissionDenied,
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(calls.get(), 1);
+        assert!(matches!(err, CopyError::Io { op: "stat", .. }), "{err}");
     }
 
     #[test]

@@ -106,6 +106,46 @@ def test_activate_reports_missing_app(bus):
     )
     _spin(ctx, done)
     assert isinstance(done[0], GLib.Error)
+    # No app on the bus: provably not delivered, so stock paste may run.
+    assert helper.delivery(done[0]) is helper.Delivery.NOT_DELIVERED
+
+
+def _err(quark: int, code: int) -> GLib.Error:
+    return GLib.Error.new_literal(quark, "boom", code)
+
+
+@pytest.mark.parametrize(
+    ("err", "expected"),
+    [
+        (None, helper.Delivery.ACCEPTED),
+        (
+            _err(Gio.DBusError.quark(), Gio.DBusError.SERVICE_UNKNOWN),
+            helper.Delivery.NOT_DELIVERED,
+        ),
+        (
+            _err(Gio.DBusError.quark(), Gio.DBusError.NAME_HAS_NO_OWNER),
+            helper.Delivery.NOT_DELIVERED,
+        ),
+        (
+            _err(Gio.DBusError.quark(), Gio.DBusError.SPAWN_CHILD_EXITED),
+            helper.Delivery.NOT_DELIVERED,
+        ),
+        # The app may have accepted it: falling back could paste twice.
+        (
+            _err(Gio.io_error_quark(), Gio.IOErrorEnum.TIMED_OUT),
+            helper.Delivery.UNKNOWN,
+        ),
+        (_err(Gio.DBusError.quark(), Gio.DBusError.NO_REPLY), helper.Delivery.UNKNOWN),
+        (_err(Gio.DBusError.quark(), Gio.DBusError.TIMEOUT), helper.Delivery.UNKNOWN),
+        (
+            _err(Gio.DBusError.quark(), Gio.DBusError.DISCONNECTED),
+            helper.Delivery.UNKNOWN,
+        ),
+        (_err(Gio.io_error_quark(), Gio.IOErrorEnum.CLOSED), helper.Delivery.UNKNOWN),
+    ],
+)
+def test_delivery_falls_back_only_when_provably_undelivered(err, expected):
+    assert helper.delivery(err) is expected
 
 
 def test_platform_data_carries_activation_token():

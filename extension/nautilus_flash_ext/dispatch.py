@@ -11,6 +11,7 @@ from gi.repository import Gdk, Gio, GLib, GObject, Gtk
 from . import clipmode, helper
 from .clipboard import ClipFiles, read_files
 from .decide import Operation, operation_for
+from .helper import Delivery
 from .runtime import Runtime
 
 LOG = logging.getLogger("nautilus-flash")
@@ -70,11 +71,13 @@ def send(  # noqa: PLR0913 - one request, spelled out
     dest: Gio.File,
     uris: Sequence[str],
     *,
-    on_done: Callable[[bool], None],
+    on_done: Callable[[Delivery], None],
 ) -> None:
+    """Send the request; `on_done` gets how far it provably got."""
     bus = rt.bus()
     if bus is None:
-        on_done(False)  # noqa: FBT003 - callback takes a bool
+        LOG.error("dispatch: no session bus; request not sent")
+        on_done(Delivery.NOT_DELIVERED)
         return
     helper.activate(
         bus,
@@ -82,7 +85,7 @@ def send(  # noqa: PLR0913 - one request, spelled out
         dest.get_uri(),
         uris,
         activation_token=activation_token(window),
-        on_done=lambda err: on_done(err is None),
+        on_done=lambda err: on_done(helper.delivery(err)),
     )
 
 
@@ -144,9 +147,15 @@ def _paste_files(  # noqa: PLR0913
     operation = operation_for(files.mode) if files.mode else hint
     was_local = clipboard.is_local()
 
-    def on_done(ok: bool) -> None:  # noqa: FBT001 - callback signature
-        if not ok:
+    def on_done(outcome: Delivery) -> None:
+        if outcome is Delivery.NOT_DELIVERED:
             on_fail()
+            return
+        if outcome is Delivery.UNKNOWN:
+            # The app may already be copying: a stock paste could duplicate it.
+            LOG.error(
+                "dispatch: %s may not have started; not retrying", operation.value
+            )
             return
         if operation is Operation.MOVE and was_local and clipboard.is_local():
             # Like stock Nautilus: a cut is consumed by its paste.

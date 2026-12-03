@@ -15,6 +15,7 @@ use rustix::io::Errno;
 use crate::control::Control;
 use crate::device;
 use crate::error::CopyError;
+use crate::flush_track::{Fallout, FlushTracker};
 use crate::interaction::{Conflict, ConflictResolution, EntryKind, ErrorAction, Interaction};
 use crate::meta::{self, XattrState};
 use crate::naming;
@@ -23,7 +24,7 @@ use crate::pacer::Pacer;
 use crate::plan::{self, FileJob, LinkJob, Plan};
 use crate::progress::{Phase, Progress};
 use crate::strategy::{self, DataCtx, Method};
-use crate::writeback::WriteBehind;
+use crate::writeback::{SMALL_FILE, WriteBehind};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MethodCounts {
@@ -195,8 +196,16 @@ fn lstat(path: &Path) -> io::Result<Option<fs::Metadata>> {
     }
 }
 
-fn is_free(path: &Path) -> bool {
-    matches!(lstat(path), Ok(None))
+/// Whether `path` is unused. A failed `lstat` (EACCES, EIO, …) is an error,
+/// never mistaken for an occupied name.
+fn probe_free(path: &Path) -> Result<bool, CopyError> {
+    match lstat(path) {
+        Ok(found) => Ok(found.is_none()),
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "cannot check whether name is free");
+            Err(CopyError::io("stat", path, e))
+        }
+    }
 }
 
 fn rename(from: &Path, to: &Path, replace: bool) -> rustix::io::Result<()> {
@@ -253,7 +262,7 @@ fn resolve_target(
             replace: true,
         })),
         ConflictResolution::KeepBoth => {
-            let path = naming::free_copy_path(parent, name, false, is_free)?;
+            let path = naming::free_copy_path_checked(parent, name, false, probe_free)?;
             Ok(Some(Target {
                 path,
                 replace: false,
@@ -271,7 +280,26 @@ fn resolve_target(
 /// `Err` only for fatal pre-flight failures (destination missing / not a
 /// directory, copying a directory into itself). Everything else — per-file
 /// errors, cancellation, abort — is reported in the returned [`Report`].
+///
+/// `progress` always ends in [`Phase::Done`], on `Err` too, so observers
+/// waiting for the phase never hang.
 pub fn run(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    opts: &CopyOptions,
+    progress: &Progress,
+    control: &Control,
+    ui: &dyn Interaction,
+) -> Result<Report, CopyError> {
+    let result = run_inner(sources, dest_dir, opts, progress, control, ui);
+    if let Err(e) = &result {
+        tracing::error!(error = %e, "operation could not start");
+        progress.set_phase(Phase::Done);
+    }
+    result
+}
+
+fn run_inner(
     sources: &[PathBuf],
     dest_dir: &Path,
     opts: &CopyOptions,
@@ -459,6 +487,10 @@ fn check_space(plan: &Plan, sh: &Shared<'_>) -> bool {
 /// Same-filesystem moves are a single `renameat2` per top-level item.
 /// Returns the sources that still need copy + delete (cross-device, or
 /// directory merges).
+///
+/// `Err` only for pre-flight failures detected before anything is moved
+/// (destination unusable, a folder moved into itself). A failure of one
+/// item is recorded in `report` and the remaining items still move.
 fn move_by_rename(
     sources: &[PathBuf],
     dest_dir: &Path,
@@ -469,106 +501,153 @@ fn move_by_rename(
 ) -> Result<Vec<PathBuf>, CopyError> {
     let dest_canon =
         fs::canonicalize(dest_dir).map_err(|e| CopyError::io("canonicalize", dest_dir, e))?;
-    let mut remaining = Vec::new();
+    // All fatal checks first, so a rejected request moves nothing.
     for src in sources {
-        control.checkpoint().map_err(|_| CopyError::Cancelled)?;
-        let src_meta =
-            fs::symlink_metadata(src).map_err(|e| CopyError::io("stat source", src, e))?;
-        let src_kind = kind_of(&src_meta);
-        if src_kind == EntryKind::Dir {
-            let src_canon =
-                fs::canonicalize(src).map_err(|e| CopyError::io("canonicalize", src, e))?;
-            if dest_canon.starts_with(&src_canon) {
-                return Err(CopyError::IntoItself {
-                    src: src.clone(),
-                    dst: dest_canon,
-                });
-            }
+        if fs::symlink_metadata(src).is_ok_and(|m| m.is_dir()) {
+            plan::check_not_into_itself(src, &dest_canon)?;
         }
-        let name = src
-            .file_name()
-            .ok_or_else(|| CopyError::io("resolve name", src, io::ErrorKind::InvalidInput))?;
-        let dst = dest_dir.join(name);
+    }
+    let mut remaining = Vec::new();
+    let mut temp_seq = 0u64;
+    for src in sources {
+        if control.checkpoint().is_err() {
+            // plan::build / execute see the cancel and report it.
+            break;
+        }
         progress.add_totals(0, 1);
-
-        // Moving into the folder it already lives in: nothing to do.
-        if let Some(existing) = lstat(&dst).map_err(|e| CopyError::io("stat", &dst, e))? {
-            if existing.dev() == src_meta.dev() && existing.ino() == src_meta.ino() {
-                progress.add_file();
-                report.entries_skipped += 1;
-                continue;
-            }
-        }
-
-        match rename(src, &dst, false) {
-            Ok(()) => {
+        match move_one(src, dest_dir, ui, &mut temp_seq, report) {
+            Ok(MoveOutcome::Renamed) => {
                 progress.add_file();
                 report.renamed += 1;
             }
-            Err(Errno::XDEV) => {
-                // add_totals(0, 1) above counted this root; the plan recounts its files.
+            Ok(MoveOutcome::Skipped) => {
+                progress.add_file();
+                report.entries_skipped += 1;
+            }
+            Ok(MoveOutcome::NeedsCopy) => {
+                // The plan recounts this root's entries.
                 progress.sub_totals(0, 1);
                 remaining.push(src.clone());
             }
-            Err(Errno::EXIST | Errno::NOTEMPTY) => {
-                let existing =
-                    fs::symlink_metadata(&dst).map_err(|e| CopyError::io("stat", &dst, e))?;
-                let dst_kind = kind_of(&existing);
-                let resolution = ui.on_conflict(&Conflict {
-                    src,
-                    dst: &dst,
-                    src_kind,
-                    dst_kind,
-                });
-                tracing::info!(src = %src.display(), dst = %dst.display(), ?resolution, "move conflict");
-                match (resolution, src_kind, dst_kind) {
-                    (ConflictResolution::Skip, ..) => {
-                        progress.add_file();
-                        report.entries_skipped += 1;
-                    }
-                    // Folder onto folder: merge through the copy path.
-                    (ConflictResolution::Replace, EntryKind::Dir, EntryKind::Dir) => {
-                        progress.sub_totals(0, 1);
-                        remaining.push(src.clone());
-                    }
-                    (ConflictResolution::Replace, _, EntryKind::Dir) => {
-                        report
-                            .errors
-                            .push(CopyError::ReplaceDirectory { path: dst });
-                        progress.add_file();
-                    }
-                    (ConflictResolution::Replace, EntryKind::Dir, _) => {
-                        fs::remove_file(&dst).map_err(|e| CopyError::io("remove", &dst, e))?;
-                        rename(src, &dst, false).map_err(|e| CopyError::io("move", src, e))?;
-                        progress.add_file();
-                        report.renamed += 1;
-                    }
-                    (ConflictResolution::Replace, ..) => {
-                        rename(src, &dst, true).map_err(|e| CopyError::io("move", src, e))?;
-                        progress.add_file();
-                        report.renamed += 1;
-                    }
-                    (ConflictResolution::KeepBoth, ..) => {
-                        let free = naming::free_copy_path(
-                            dest_dir,
-                            name,
-                            src_kind == EntryKind::Dir,
-                            is_free,
-                        )?;
-                        rename(src, &free, false).map_err(|e| CopyError::io("move", src, e))?;
-                        progress.add_file();
-                        report.renamed += 1;
-                    }
-                }
-            }
             Err(e) => {
-                tracing::error!(src = %src.display(), errno = %e, "rename failed");
-                report.errors.push(CopyError::io("move", src, e));
+                tracing::error!(src = %src.display(), error = %e, "move failed");
+                report.errors.push(e);
                 progress.add_file();
             }
         }
     }
     Ok(remaining)
+}
+
+enum MoveOutcome {
+    Renamed,
+    Skipped,
+    /// Cross-device, or a folder merge: goes through copy + delete.
+    NeedsCopy,
+}
+
+fn move_one(
+    src: &Path,
+    dest_dir: &Path,
+    ui: &dyn Interaction,
+    temp_seq: &mut u64,
+    report: &mut Report,
+) -> Result<MoveOutcome, CopyError> {
+    let src_meta = fs::symlink_metadata(src).map_err(|e| CopyError::io("stat source", src, e))?;
+    let src_kind = kind_of(&src_meta);
+    let name = src
+        .file_name()
+        .ok_or_else(|| CopyError::io("resolve name", src, io::ErrorKind::InvalidInput))?;
+    let dst = dest_dir.join(name);
+
+    // Moving into the folder it already lives in: nothing to do.
+    if let Some(existing) = lstat(&dst).map_err(|e| CopyError::io("stat", &dst, e))? {
+        if existing.dev() == src_meta.dev() && existing.ino() == src_meta.ino() {
+            return Ok(MoveOutcome::Skipped);
+        }
+    }
+
+    match rename(src, &dst, false) {
+        Ok(()) => Ok(MoveOutcome::Renamed),
+        Err(Errno::XDEV) => Ok(MoveOutcome::NeedsCopy),
+        Err(Errno::EXIST | Errno::NOTEMPTY) => {
+            let existing =
+                fs::symlink_metadata(&dst).map_err(|e| CopyError::io("stat", &dst, e))?;
+            let dst_kind = kind_of(&existing);
+            let resolution = ui.on_conflict(&Conflict {
+                src,
+                dst: &dst,
+                src_kind,
+                dst_kind,
+            });
+            tracing::info!(src = %src.display(), dst = %dst.display(), ?resolution, "move conflict");
+            match (resolution, src_kind, dst_kind) {
+                (ConflictResolution::Skip, ..) => Ok(MoveOutcome::Skipped),
+                // Folder onto folder: merge through the copy path.
+                (ConflictResolution::Replace, EntryKind::Dir, EntryKind::Dir) => {
+                    Ok(MoveOutcome::NeedsCopy)
+                }
+                (ConflictResolution::Replace, _, EntryKind::Dir) => {
+                    Err(CopyError::ReplaceDirectory { path: dst })
+                }
+                (ConflictResolution::Replace, EntryKind::Dir, _) => {
+                    replace_with_dir(src, &dst, temp_seq, report)
+                }
+                (ConflictResolution::Replace, ..) => {
+                    rename(src, &dst, true).map_err(|e| CopyError::io("move", src, e))?;
+                    Ok(MoveOutcome::Renamed)
+                }
+                (ConflictResolution::KeepBoth, ..) => {
+                    let free = naming::free_copy_path_checked(
+                        dest_dir,
+                        name,
+                        src_kind == EntryKind::Dir,
+                        probe_free,
+                    )?;
+                    rename(src, &free, false).map_err(|e| CopyError::io("move", src, e))?;
+                    Ok(MoveOutcome::Renamed)
+                }
+            }
+        }
+        Err(e) => Err(CopyError::io("move", src, e)),
+    }
+}
+
+/// Moves folder `src` onto non-folder `dst`. A directory cannot be renamed
+/// over a file, so `dst` is first set aside under a temporary name and put
+/// back if the move fails: the old file is never lost to a failed move.
+fn replace_with_dir(
+    src: &Path,
+    dst: &Path,
+    temp_seq: &mut u64,
+    report: &mut Report,
+) -> Result<MoveOutcome, CopyError> {
+    let parent = dst.parent().unwrap_or(Path::new("."));
+    let aside = loop {
+        *temp_seq += 1;
+        let candidate = parent.join(format!(".flash-{}-m{}.part", std::process::id(), temp_seq));
+        match rename(dst, &candidate, false) {
+            Ok(()) => break candidate,
+            Err(Errno::EXIST) => {}
+            Err(e) => return Err(CopyError::io("move aside", dst, e)),
+        }
+    };
+    if let Err(e) = rename(src, dst, false) {
+        if let Err(restore) = rename(&aside, dst, false) {
+            tracing::error!(aside = %aside.display(), dst = %dst.display(), error = %restore, "could not restore replaced file");
+            report
+                .errors
+                .push(CopyError::io("restore replaced file", &aside, restore));
+        }
+        return Err(CopyError::io("move", src, e));
+    }
+    if let Err(e) = fs::remove_file(&aside) {
+        tracing::warn!(path = %aside.display(), error = %e, "could not remove replaced file");
+        report
+            .warnings
+            .push(CopyError::io("remove replaced file", &aside, e));
+    }
+    Ok(MoveOutcome::Renamed)
 }
 
 // ---------------------------------------------------------------------------
@@ -651,12 +730,13 @@ fn create_one_dir(
                 }
             }
             ConflictResolution::KeepBoth => {
-                match naming::free_copy_path(parent, &dir.name, true, is_free) {
+                match naming::free_copy_path_checked(parent, &dir.name, true, probe_free) {
                     Ok(p) => target = p,
-                    Err(e) => {
-                        sh.ask_error(e, dir.root);
-                        return None;
-                    }
+                    Err(e) => match sh.ask_error(e, dir.root) {
+                        // Re-examines the original name: the conflict may be gone.
+                        ErrorAction::Retry => target = parent.join(&dir.name),
+                        ErrorAction::Skip | ErrorAction::Abort => return None,
+                    },
                 }
             }
         }
@@ -724,6 +804,7 @@ fn worker(
     let mut methods = MethodCounts::default();
     let mut token = 0u64;
     let mut no_reflink = Vec::new();
+    let mut track = FlushTracker::default();
 
     loop {
         let i = next.fetch_add(1, Ordering::Relaxed);
@@ -738,6 +819,7 @@ fn worker(
             sh.mark_incomplete(job.root);
             continue;
         };
+        track.file_started(job.root);
         loop {
             token += 1;
             let mut reported = 0u64;
@@ -752,7 +834,11 @@ fn worker(
                 no_reflink: &mut no_reflink,
             };
             match copy_file(&mut ctx, job, parent) {
-                Ok(Some(method)) => {
+                Ok(Some((method, dst))) => {
+                    if job.len >= SMALL_FILE {
+                        // Its ranges may still fail after it counts as copied.
+                        track.file_copied(token, job.root, job.len, dst);
+                    }
                     methods.add(method);
                     sh.files_copied.fetch_add(1, Ordering::Relaxed);
                     sh.bytes_copied.fetch_add(job.len, Ordering::Relaxed);
@@ -780,17 +866,46 @@ fn worker(
                 }
             }
         }
+        settle_write_back(&mut wb, &mut track, sh, &plan.dest_dir);
     }
 
     if let Err(e) = wb.drain() {
-        // Data did not reach the device; cannot attribute to one file.
-        sh.record_error(CopyError::io("flush to device", &plan.dest_dir, e));
+        // Final syncfs: cannot be pinned to one file.
+        apply_fallout(sh, track.unattributed(e, &plan.dest_dir));
     }
+    settle_write_back(&mut wb, &mut track, sh, &plan.dest_dir);
     sh.add_warnings(&mut warnings);
     sh.methods
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .merge(methods);
+}
+
+/// Turns write-back failures of earlier files into errors on those files.
+fn settle_write_back(
+    wb: &mut WriteBehind,
+    track: &mut FlushTracker,
+    sh: &Shared<'_>,
+    dest_dir: &Path,
+) {
+    for failure in wb.take_failures() {
+        apply_fallout(sh, track.attribute(failure, dest_dir));
+    }
+    track.prune(wb.oldest_in_flight());
+}
+
+/// Data that was counted as copied did not reach the device: report it,
+/// un-count it, and keep the affected move sources.
+fn apply_fallout(sh: &Shared<'_>, fallout: Fallout) {
+    tracing::error!(error = %fallout.error, roots = ?fallout.roots, "data did not reach the device");
+    for &root in &fallout.roots {
+        sh.mark_incomplete(root);
+    }
+    if let Some(len) = fallout.uncounted {
+        sh.files_copied.fetch_sub(1, Ordering::Relaxed);
+        sh.bytes_copied.fetch_sub(len, Ordering::Relaxed);
+    }
+    sh.record_error(fallout.error);
 }
 
 struct FileCtx<'a, 's> {
@@ -804,12 +919,13 @@ struct FileCtx<'a, 's> {
     no_reflink: &'a mut Vec<u64>,
 }
 
-/// One attempt at one file. `Ok(None)` = skipped by conflict resolution.
+/// One attempt at one file. `Ok(None)` = skipped by conflict resolution;
+/// otherwise the method used and the final destination path.
 fn copy_file(
     ctx: &mut FileCtx<'_, '_>,
     job: &FileJob,
     parent: &Path,
-) -> Result<Option<Method>, CopyError> {
+) -> Result<Option<(Method, PathBuf)>, CopyError> {
     let sh = ctx.sh;
     sh.control.checkpoint()?;
     sh.progress.set_current(Arc::from(job.src.as_path()));
@@ -889,7 +1005,7 @@ fn copy_file(
             .map_err(|e| CopyError::io("replace", &target.path, e))?;
     }
     guard.armed = false;
-    Ok(Some(method))
+    Ok(Some((method, target.path)))
 }
 
 // ---------------------------------------------------------------------------
@@ -970,20 +1086,69 @@ fn copy_link(
 // Move clean-up
 // ---------------------------------------------------------------------------
 
+/// Deletes what the plan copied, and nothing else: files and links one by
+/// one, then folders bottom-up with `rmdir`. An entry created in a source
+/// folder after the walk is never copied, so it keeps its folder alive; an
+/// entry changed since the walk is kept too.
 fn remove_moved_sources(plan: &Plan, sh: &Shared<'_>) {
-    for (root, src) in plan.roots.iter().enumerate() {
-        if sh.root_incomplete[root].load(Ordering::Relaxed) {
-            tracing::info!(src = %src.display(), "keeping source: not fully copied");
-            continue;
+    let done: Vec<bool> = sh
+        .root_incomplete
+        .iter()
+        .map(|f| !f.load(Ordering::Relaxed))
+        .collect();
+    for (src, _) in plan.roots.iter().zip(&done).filter(|(_, d)| !**d) {
+        tracing::info!(src = %src.display(), "keeping source: not fully copied");
+    }
+    let complete = |root: usize| done.get(root).copied().unwrap_or(false);
+    for f in plan.files.iter().filter(|f| complete(f.root)) {
+        remove_planned_entry(sh, &f.src, &f.meta, Some(f.len));
+    }
+    for l in plan.links.iter().filter(|l| complete(l.root)) {
+        remove_planned_entry(sh, &l.src, &l.meta, None);
+    }
+    // Pre-order list reversed: children before their parents.
+    for d in plan.dirs.iter().rev().filter(|d| complete(d.root)) {
+        match fs::remove_dir(&d.src) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                tracing::debug!(src = %d.src.display(), "moved folder already gone");
+            }
+            Err(e) => {
+                // ENOTEMPTY: something not in the plan lives here; keep it.
+                tracing::warn!(src = %d.src.display(), error = %e, "keeping source folder");
+                sh.record_error(CopyError::io("remove moved source", &d.src, e));
+            }
         }
-        let result = match fs::symlink_metadata(src) {
-            Ok(m) if m.is_dir() => fs::remove_dir_all(src),
-            Ok(_) => fs::remove_file(src),
-            Err(e) => Err(e),
-        };
-        if let Err(e) = result {
+    }
+}
+
+/// Unlinks one planned file or link, unless it is no longer the entry that
+/// was copied (replaced, or a file whose size or mtime changed).
+fn remove_planned_entry(sh: &Shared<'_>, src: &Path, planned: &plan::Meta, len: Option<u64>) {
+    let now = match fs::symlink_metadata(src) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            tracing::debug!(src = %src.display(), "moved entry already gone");
+            return;
+        }
+        Err(e) => {
             sh.record_error(CopyError::io("remove moved source", src, e));
+            return;
         }
+    };
+    let unchanged = now.dev() == planned.dev
+        && now.ino() == planned.ino
+        && len.is_none_or(|l| now.len() == l && (now.mtime(), now.mtime_nsec()) == planned.mtime);
+    if !unchanged {
+        tracing::warn!(src = %src.display(), "source changed after it was copied; keeping it");
+        sh.record_error(CopyError::SourceChanged {
+            path: src.to_path_buf(),
+        });
+        return;
+    }
+    if let Err(e) = fs::remove_file(src) {
+        tracing::error!(src = %src.display(), error = %e, "could not remove moved source");
+        sh.record_error(CopyError::io("remove moved source", src, e));
     }
 }
 

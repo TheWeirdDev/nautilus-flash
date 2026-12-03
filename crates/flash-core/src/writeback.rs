@@ -49,6 +49,23 @@ pub const SMALL_FILE: u64 = 1024 * 1024;
 /// Hard cap on duplicated descriptors held per worker.
 const MAX_IN_FLIGHT_FILES: usize = 64;
 
+type WaitFn = fn(BorrowedFd<'_>, u64, u64, libc::c_uint) -> io::Result<()>;
+type SyncFsFn = fn(BorrowedFd<'_>) -> io::Result<()>;
+
+fn syncfs(fd: BorrowedFd<'_>) -> io::Result<()> {
+    rustix::fs::syncfs(fd).map_err(io::Error::from)
+}
+
+/// Data that did not reach the device, found while waiting on write-back.
+#[derive(Debug)]
+pub struct WriteBackFailure {
+    /// The `token` passed to [`WriteBehind::wrote`] for the file whose range
+    /// failed; `None` when the failure covers a whole filesystem flush
+    /// (`syncfs` of batched small files) and cannot be pinned to one file.
+    pub token: Option<u64>,
+    pub error: io::Error,
+}
+
 struct InFlight {
     token: u64,
     file: File,
@@ -67,6 +84,11 @@ pub struct WriteBehind {
     small_fd: Option<File>,
     /// Set after the first ENOSYS/EINVAL etc.; the filesystem cannot do it.
     disabled: bool,
+    /// Failures of files other than the one being written; see
+    /// [`WriteBehind::take_failures`].
+    failures: Vec<WriteBackFailure>,
+    wait: WaitFn,
+    syncfs: SyncFsFn,
 }
 
 impl WriteBehind {
@@ -79,7 +101,26 @@ impl WriteBehind {
             small_unsynced: 0,
             small_fd: None,
             disabled: window.is_none(),
+            failures: Vec::new(),
+            wait: sync_file_range,
+            syncfs,
         }
+    }
+
+    /// Failures found since the last call that belong to files *other* than
+    /// the one being written when they surfaced. The caller must attribute
+    /// them (by token) to the right file; [`WriteBehind::wrote`] reports
+    /// only the current file's own failures as `Err`.
+    pub fn take_failures(&mut self) -> Vec<WriteBackFailure> {
+        std::mem::take(&mut self.failures)
+    }
+
+    /// Token of the oldest file with ranges still in flight. Every token
+    /// below it has either reached the device or is in
+    /// [`WriteBehind::take_failures`].
+    #[must_use]
+    pub fn oldest_in_flight(&self) -> Option<u64> {
+        self.in_flight.front().map(|f| f.token)
     }
 
     fn disable(&mut self, err: &io::Error) {
@@ -108,7 +149,7 @@ impl WriteBehind {
         if file_len < SMALL_FILE {
             return self.wrote_small(file, to - from);
         }
-        if let Err(e) = sync_file_range(file.as_fd(), from, to - from, START) {
+        if let Err(e) = (self.wait)(file.as_fd(), from, to - from, START) {
             self.disable(&e);
             return Ok(());
         }
@@ -123,7 +164,7 @@ impl WriteBehind {
             }),
         }
         self.pending_bytes += to - from;
-        self.throttle()
+        self.throttle(Some(token))
     }
 
     fn wrote_small(&mut self, file: &File, n: u64) -> io::Result<()> {
@@ -132,25 +173,31 @@ impl WriteBehind {
             self.small_fd = Some(file.try_clone()?);
         }
         if self.small_unsynced > self.window {
-            self.flush_small(file.as_fd())?;
+            if let Err(error) = self.flush_small(file.as_fd()) {
+                // Covers every small file since the last flush, not just this one.
+                tracing::error!(%error, "syncfs failed: batched small files may not be on the device");
+                self.failures.push(WriteBackFailure { token: None, error });
+            }
         }
         Ok(())
     }
 
     fn flush_small(&mut self, fd: BorrowedFd<'_>) -> io::Result<()> {
         self.small_unsynced = 0;
-        rustix::fs::syncfs(fd).map_err(io::Error::from)
+        (self.syncfs)(fd)
     }
 
     /// Wait for the oldest ranges until within the byte and file budgets.
-    fn throttle(&mut self) -> io::Result<()> {
+    /// A failed range of `current` is returned as `Err`; failed ranges of
+    /// other files are queued in `failures` and waiting continues.
+    fn throttle(&mut self, current: Option<u64>) -> io::Result<()> {
         while self.pending_bytes > self.window || self.in_flight.len() > MAX_IN_FLIGHT_FILES {
             let Some(oldest) = self.in_flight.pop_front() else {
                 self.pending_bytes = 0;
                 break;
             };
             self.pending_bytes -= oldest.to - oldest.from;
-            if let Err(e) = sync_file_range(
+            if let Err(e) = (self.wait)(
                 oldest.file.as_fd(),
                 oldest.from,
                 oldest.to - oldest.from,
@@ -158,7 +205,15 @@ impl WriteBehind {
             ) {
                 if matches!(e.raw_os_error(), Some(libc::EIO | libc::ENOSPC)) {
                     // Real write-back failure: data did not reach the device.
-                    return Err(e);
+                    if current == Some(oldest.token) {
+                        return Err(e);
+                    }
+                    tracing::error!(error = %e, token = oldest.token, "write-back failed for an earlier file");
+                    self.failures.push(WriteBackFailure {
+                        token: Some(oldest.token),
+                        error: e,
+                    });
+                    continue;
                 }
                 self.disable(&e);
                 return Ok(());
@@ -168,12 +223,14 @@ impl WriteBehind {
     }
 
     /// Wait for everything still in flight (end of a worker's run).
+    /// Per-file failures land in [`WriteBehind::take_failures`]; `Err` is a
+    /// failed final `syncfs`, which cannot be pinned to one file.
     pub fn drain(&mut self) -> io::Result<()> {
         if self.disabled {
             return Ok(());
         }
         let window = std::mem::replace(&mut self.window, 0);
-        let result = self.throttle();
+        let result = self.throttle(None);
         self.window = window;
         result?;
         if self.small_unsynced > 0 {
@@ -251,6 +308,90 @@ mod tests {
             assert_eq!(wb.in_flight.len(), 1);
             assert_eq!(wb.pending_bytes, 8192);
         }
+    }
+
+    fn eio_on_wait(_: BorrowedFd<'_>, _: u64, _: u64, flags: libc::c_uint) -> io::Result<()> {
+        if flags == WAIT {
+            Err(io::Error::from_raw_os_error(libc::EIO))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn eio_syncfs(_: BorrowedFd<'_>) -> io::Result<()> {
+        Err(io::Error::from_raw_os_error(libc::EIO))
+    }
+
+    fn big_file(dir: &std::path::Path, name: &str) -> File {
+        let mut f = File::create(dir.join(name)).unwrap();
+        f.write_all(&[3u8; 4096]).unwrap();
+        f
+    }
+
+    #[test]
+    fn earlier_files_failure_is_queued_not_blamed_on_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = WriteBehind::new(Some(4096));
+        wb.wait = eio_on_wait;
+        let (a, b) = (big_file(dir.path(), "a"), big_file(dir.path(), "b"));
+        wb.wrote(&a, 1, BIG, 0, 4096).unwrap(); // within window: no wait yet
+        // B pushes the window over: waits on A, which fails.
+        wb.wrote(&b, 2, BIG, 0, 4096)
+            .expect("A's failure must not fail B");
+        let failures = wb.take_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].token, Some(1));
+        assert_eq!(failures[0].error.raw_os_error(), Some(libc::EIO));
+        assert_eq!(wb.oldest_in_flight(), Some(2));
+        assert!(wb.take_failures().is_empty(), "failures are taken once");
+    }
+
+    #[test]
+    fn current_files_own_failure_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = WriteBehind::new(Some(1024));
+        wb.wait = eio_on_wait;
+        let a = big_file(dir.path(), "a");
+        let err = wb.wrote(&a, 7, BIG, 0, 4096).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EIO));
+        assert!(wb.take_failures().is_empty());
+    }
+
+    #[test]
+    fn drain_queues_every_failed_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = WriteBehind::new(Some(1 << 30));
+        wb.wait = eio_on_wait;
+        for t in 1..=3 {
+            let f = big_file(dir.path(), &format!("f{t}"));
+            wb.wrote(&f, t, BIG, 0, 4096).unwrap();
+        }
+        wb.drain().unwrap();
+        let tokens: Vec<_> = wb.take_failures().iter().map(|f| f.token).collect();
+        assert_eq!(tokens, [Some(1), Some(2), Some(3)]);
+        assert_eq!(wb.oldest_in_flight(), None);
+    }
+
+    #[test]
+    fn small_file_syncfs_failure_is_unattributed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = WriteBehind::new(Some(1024));
+        wb.syncfs = eio_syncfs;
+        let f = big_file(dir.path(), "s");
+        wb.wrote(&f, 1, 4096, 0, 4096).unwrap();
+        let failures = wb.take_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].token, None);
+    }
+
+    #[test]
+    fn drain_reports_final_syncfs_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wb = WriteBehind::new(Some(1 << 20));
+        wb.syncfs = eio_syncfs;
+        let f = big_file(dir.path(), "s");
+        wb.wrote(&f, 1, 4096, 0, 4096).unwrap();
+        assert!(wb.drain().is_err());
     }
 
     #[test]
